@@ -1,0 +1,139 @@
+import os
+import json
+
+print(">>> STARTING DAY 7 UPDATE (Swiggy Instamart Agent)...")
+
+# --- 1. CREATE CATALOG (The "Database") ---
+catalog_data = {
+    "groceries": [
+        {"id": "milk", "name": "Amul Gold Milk (500ml)", "price": 34},
+        {"id": "bread", "name": "Modern Brown Bread", "price": 45},
+        {"id": "eggs", "name": "Farm Fresh Eggs (6pcs)", "price": 60}
+    ],
+    "snacks": [
+        {"id": "chips", "name": "Lays Magic Masala", "price": 20},
+        {"id": "coke", "name": "Coca Cola (300ml)", "price": 40},
+        {"id": "chocolate", "name": "Dairy Milk Silk", "price": 80}
+    ],
+    "pantry": [
+        {"id": "pasta", "name": "Penne Pasta (500g)", "price": 120},
+        {"id": "sauce", "name": "Pasta Sauce", "price": 150},
+        {"id": "pb", "name": "Peanut Butter", "price": 180},
+        {"id": "jam", "name": "Kissan Mix Fruit Jam", "price": 100}
+    ]
+}
+
+# Save catalog file
+catalog_path = "falcon-tdova-nov25-livekit/backend/src/catalog.json"
+try:
+    os.makedirs(os.path.dirname(catalog_path), exist_ok=True)
+    with open(catalog_path, "w") as f:
+        json.dump(catalog_data, f, indent=2)
+    print("✅ Created Grocery Catalog.")
+except:
+    pass
+
+# --- 2. THE ORDERING AGENT CODE ---
+agent_code = """
+import logging
+import json
+import os
+from datetime import datetime
+from dotenv import load_dotenv
+from livekit.agents import (
+    AutoSubscribe,
+    JobContext,
+    JobProcess,
+    WorkerOptions,
+    cli,
+    llm,
+)
+from livekit.agents.pipeline import VoicePipelineAgent
+from livekit.plugins import openai, deepgram, silero
+from livekit.plugins.murf import TTS as MurfTTS
+
+load_dotenv(dotenv_path=".env.local")
+logger = logging.getLogger("grocery-agent")
+
+# --- FILE HELPERS ---
+ORDER_FILE = "current_order.json"
+CATALOG_FILE = os.path.join(os.path.dirname(__file__), "catalog.json")
+
+def load_catalog():
+    try:
+        with open(CATALOG_FILE, "r") as f:
+            return f.read()
+    except:
+        return "Error loading catalog."
+
+def save_order(order_json):
+    try:
+        data = json.loads(order_json)
+        data["timestamp"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        data["status"] = "ORDER_PLACED"
+        
+        with open(ORDER_FILE, "w") as f:
+            json.dump(data, f, indent=2)
+        print(f">>> ORDER SAVED: {ORDER_FILE}")
+        return True
+    except Exception as e:
+        print(f"Error saving order: {e}")
+        return False
+
+def prewarm(proc: JobProcess):
+    proc.userdata["vad"] = silero.VAD.load()
+
+async def entrypoint(ctx: JobContext):
+    catalog_text = load_catalog()
+    
+    # System Prompt: The "Brain" of the Shopkeeper
+    system_prompt = (
+        "You are the 'Swiggy Genie', a helpful grocery shopping assistant. "
+        "Your goal is to help users build a cart and place an order. "
+        f"CATALOG: {catalog_text} "
+        
+        "RULES:"
+        "1. Greet the user: 'Hi! Welcome to Swiggy Instamart. What can I get for you today?'"
+        "2. CART LOGIC: You must keep track of the cart in your memory. If a user adds an item, confirm it."
+        
+        "3. SMART RECIPES (IMPORTANT): "
+        "   - If user asks for 'Sandwich ingredients', add 'Modern Brown Bread' and 'Peanut Butter'."
+        "   - If user asks for 'Pasta ingredients', add 'Penne Pasta' and 'Pasta Sauce'."
+        "   - Always tell the user what you added: 'I've added bread and peanut butter for your sandwich.'"
+        
+        "4. CLOSING THE ORDER:"
+        "   - When the user says 'Place Order' or 'That is all', read back the final items and the Total Price."
+        "   - THEN, output this exact hidden command:"
+        "   'SAVE_ORDER|{\"items\": [{\"name\": \"...\", \"price\": 0}], \"total\": 0}'"
+        "   (Calculate the total yourself and fill the JSON)."
+    )
+
+    initial_ctx = llm.ChatContext().append(role="system", text=system_prompt)
+
+    await ctx.connect(auto_subscribe=AutoSubscribe.AUDIO_ONLY)
+    participant = await ctx.wait_for_participant()
+
+    agent = VoicePipelineAgent(
+        vad=ctx.proc.userdata["vad"],
+        stt=deepgram.STT(),
+        llm=openai.LLM(model="gpt-4o-mini"),
+        tts=MurfTTS(voice="en-US-f-aria"), # Cheerful Assistant Voice
+        chat_ctx=initial_ctx,
+    )
+
+    agent.start(ctx.room, participant)
+    await agent.say("Hi! Welcome to Swiggy Instamart. What can I get for you today?", allow_interruptions=True)
+
+    # --- LISTENER FOR SAVE COMMAND ---
+    @agent.on("agent_speech_committed")
+    def on_speech(msg):
+        text = msg.content
+        if "SAVE_ORDER|" in text:
+            try:
+                # Extract JSON
+                json_part = text.split("SAVE_ORDER|")[1].strip()
+                # Clean trailing chars if any
+                if "}" in json_part:
+                    json_part = json_part[:json_part.rfind("}")+1]
+                save_order(json_part)
+            except:...
